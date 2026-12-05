@@ -24,8 +24,26 @@ CREATE TABLE IF NOT EXISTS defects (
     status            TEXT NOT NULL DEFAULT 'active',  -- active | repaired
     source            TEXT NOT NULL DEFAULT 'report', -- initial | form | report
     created_at        TEXT NOT NULL,
-    repaired_at      TEXT,
-    repaired_patch_id INTEGER REFERENCES patches(id)
+    repaired_at       TEXT,
+    repaired_patch_id INTEGER REFERENCES patches(id),
+    loan_id           INTEGER REFERENCES loans(id)     -- 借出期间登记的错孔关联到借条
+);
+
+CREATE TABLE IF NOT EXISTS loans (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no             TEXT NOT NULL UNIQUE,       -- 借条号（归还时凭此号）
+    borrower_name          TEXT NOT NULL,              -- 领用人
+    borrower_contact       TEXT NOT NULL,              -- 联系方式
+    note                   TEXT,
+    status                 TEXT NOT NULL DEFAULT 'out', -- out(借出中) | returned(已归还)
+    lent_at                TEXT NOT NULL,
+    returned_at            TEXT,
+    return_defect_count    INTEGER,                    -- 归还时点在册待修错孔数
+    return_defect_columns  TEXT,                       -- 同左，JSON 列号清单
+    return_plan_id         INTEGER,                    -- 归还后重排产出（或撤回）的方案 id
+    return_ok              INTEGER,                    -- 1 重排成功 / 0 无解或出错 / NULL 未还
+    return_reason          TEXT,                       -- 无解原因
+    return_error           TEXT                        -- 重排异常信息
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -74,7 +92,23 @@ CREATE INDEX IF NOT EXISTS idx_patches_plan ON patches(plan_id);
 CREATE INDEX IF NOT EXISTS idx_patches_status ON patches(status);
 CREATE INDEX IF NOT EXISTS idx_seams_patch ON seams(patch_id);
 CREATE INDEX IF NOT EXISTS idx_seams_status ON seams(status, position);
+CREATE INDEX IF NOT EXISTS idx_loans_status ON loans(status, id);
 """
+
+# 旧库迁移：defects 新增 loan_id（新建库时 SCHEMA 已含此列）。
+MIGRATIONS = (
+    ("defects", "loan_id",
+     "ALTER TABLE defects ADD COLUMN loan_id INTEGER REFERENCES loans(id)"),
+)
+
+
+def _apply_migrations(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in MIGRATIONS:
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(ddl)
+    # loan_id 列就绪后再建索引（新库 SCHEMA 已含列，旧库刚由上面的 ALTER 补上）。
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_defects_loan ON defects(loan_id)")
 
 
 def now_iso() -> str:
@@ -94,6 +128,7 @@ def init_db(db_path: str | Path) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     conn.executescript(SCHEMA)
+    _apply_migrations(conn)
     conn.commit()
     return conn
 
@@ -139,8 +174,12 @@ def save_settings(conn: sqlite3.Connection, n: int, cuts: list[int], min_gap: in
 # defects
 # ---------------------------------------------------------------------------
 
-def add_defect_reports(conn: sqlite3.Connection, columns: Iterable[int], source: str) -> list[int]:
-    """登记错孔上报。同列已有 active 记录时幂等跳过；已修列再次上报会新增 active 行。"""
+def add_defect_reports(conn: sqlite3.Connection, columns: Iterable[int], source: str,
+                       loan_id: int | None = None) -> list[int]:
+    """登记错孔上报。同列已有 active 记录时幂等跳过；已修列再次上报会新增 active 行。
+
+    借出期间上报的错孔带 loan_id，便于按借出单汇总“应联系哪位领用人”。
+    """
     inserted: list[int] = []
     ts = now_iso()
     for col in sorted(set(int(c) for c in columns)):
@@ -150,12 +189,14 @@ def add_defect_reports(conn: sqlite3.Connection, columns: Iterable[int], source:
         if exists:
             continue
         conn.execute(
-            "INSERT INTO defects(column_no, status, source, created_at) VALUES (?, 'active', ?, ?)",
-            (col, source, ts),
+            "INSERT INTO defects(column_no, status, source, created_at, loan_id) "
+            "VALUES (?, 'active', ?, ?, ?)",
+            (col, source, ts, loan_id),
         )
         inserted.append(col)
     if inserted:
-        log_event(conn, "defects_reported", {"columns": inserted, "source": source})
+        log_event(conn, "defects_reported",
+                  {"columns": inserted, "source": source, "loan_id": loan_id})
     return inserted
 
 
@@ -164,6 +205,18 @@ def active_defect_columns(conn: sqlite3.Connection) -> list[int]:
         "SELECT DISTINCT column_no FROM defects WHERE status='active' ORDER BY column_no"
     ).fetchall()
     return [r["column_no"] for r in rows]
+
+
+def active_defect_loans(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """在册待修错孔涉及的借出单（领用人联系方式），按借条号排序。"""
+    rows = conn.execute(
+        """SELECT DISTINCT l.id, l.receipt_no, l.borrower_name, l.borrower_contact,
+                  l.lent_at, l.status
+           FROM defects d JOIN loans l ON l.id = d.loan_id
+           WHERE d.status='active'
+           ORDER BY l.id"""
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def defect_counts(conn: sqlite3.Connection) -> dict[str, int]:
@@ -294,6 +347,102 @@ def complete_patch(conn: sqlite3.Connection, patch_id: int) -> dict[str, Any] | 
 
 
 # ---------------------------------------------------------------------------
+# loans（纸带借出 / 归还）
+# ---------------------------------------------------------------------------
+
+def get_active_loan(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM loans WHERE status='out' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return _loan_row(conn, row)
+
+
+def get_loan_by_receipt(conn: sqlite3.Connection, receipt_no: str) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM loans WHERE receipt_no=? LIMIT 1", (receipt_no,)).fetchone()
+    return _loan_row(conn, row)
+
+
+def get_loan(conn: sqlite3.Connection, loan_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM loans WHERE id=? LIMIT 1", (loan_id,)).fetchone()
+    return _loan_row(conn, row)
+
+
+def _loan_row(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["return_ok"] = None if row["return_ok"] is None else bool(row["return_ok"])
+    d["return_defect_columns"] = (
+        json.loads(row["return_defect_columns"]) if row["return_defect_columns"] else []
+    )
+    d["active_defect_count"] = conn.execute(
+        "SELECT COUNT(*) AS c FROM defects WHERE status='active' AND loan_id=?", (row["id"],)
+    ).fetchone()["c"]
+    d["all_defect_columns"] = [
+        r["column_no"] for r in conn.execute(
+            "SELECT DISTINCT column_no FROM defects WHERE loan_id=? ORDER BY column_no",
+            (row["id"],)).fetchall()
+    ]
+    return d
+
+
+def _next_receipt_no(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT COUNT(*) AS c FROM loans").fetchone()
+    return f"JT-{int(row['c']) + 1:04d}"
+
+
+def create_loan(conn: sqlite3.Connection, borrower_name: str, borrower_contact: str,
+                note: str | None) -> dict[str, Any]:
+    """登记借出：借条号顺序生成，落库即视为在库纸带已交给领用人。"""
+    ts = now_iso()
+    receipt_no = _next_receipt_no(conn)
+    cur = conn.execute(
+        """INSERT INTO loans(receipt_no, borrower_name, borrower_contact, note, status, lent_at)
+           VALUES (?, ?, ?, ?, 'out', ?)""",
+        (receipt_no, borrower_name, borrower_contact, note, ts),
+    )
+    loan_id = int(cur.lastrowid)
+    log_event(conn, "tape_lent",
+              {"loan_id": loan_id, "receipt_no": receipt_no,
+               "borrower_name": borrower_name, "borrower_contact": borrower_contact})
+    out = get_loan(conn, loan_id)
+    assert out is not None
+    return out
+
+
+def mark_loan_returned(conn: sqlite3.Connection, loan_id: int,
+                       defect_columns: list[int]) -> None:
+    """先收回纸带：无论后续重排成败，归还状态与在册错孔都要先落盘。"""
+    ts = now_iso()
+    conn.execute(
+        """UPDATE loans SET status='returned', returned_at=?, return_defect_count=?,
+               return_defect_columns=? WHERE id=?""",
+        (ts, len(defect_columns), json.dumps(defect_columns), loan_id),
+    )
+    log_event(conn, "tape_returned",
+              {"loan_id": loan_id, "returned_at": ts,
+               "defect_count": len(defect_columns), "defect_columns": defect_columns})
+
+
+def finish_loan_replan(conn: sqlite3.Connection, loan_id: int, *, ok: bool,
+                       plan_id: int | None, reason: str | None,
+                       error: str | None = None) -> None:
+    conn.execute(
+        """UPDATE loans SET return_ok=?, return_plan_id=?, return_reason=?, return_error=?
+           WHERE id=?""",
+        (1 if ok else 0, plan_id, reason, error, loan_id),
+    )
+    log_event(conn, "return_replan_recorded",
+              {"loan_id": loan_id, "ok": ok, "plan_id": plan_id,
+               "reason": reason, "error": error})
+
+
+def list_loans(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM loans ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [_loan_row(conn, r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
 # 状态聚合
 # ---------------------------------------------------------------------------
 
@@ -345,7 +494,7 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
            ORDER BY p.done_at DESC, p.id DESC LIMIT 100""").fetchall()]
 
     defect_rows = [dict(r) for r in conn.execute(
-        "SELECT column_no, status, source, created_at, repaired_at FROM defects "
+        "SELECT column_no, status, source, created_at, repaired_at, loan_id FROM defects "
         "ORDER BY id DESC LIMIT 200").fetchall()]
 
     events = [dict(r) for r in conn.execute(
@@ -356,8 +505,14 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
         except json.JSONDecodeError:
             e["detail"] = {}
 
+    active_loan = get_active_loan(conn)
+    loans = list_loans(conn)
     return {
         "settings": settings,
+        "tape_status": "out" if active_loan is not None else "in_stock",
+        "active_loan": active_loan,
+        "loans": loans,
+        "defect_loans": active_defect_loans(conn),
         "active_defect_columns": active_defect_columns(conn),
         "defect_counts": defect_counts(conn),
         "recent_defects": defect_rows,
@@ -378,8 +533,13 @@ def get_state(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def reset_all(conn: sqlite3.Connection) -> None:
-    for table in ("events", "seams", "patches", "plans", "defects", "settings"):
+    # 子表先删：defects/seams/patches 引用 loans/plans/patches，外键才不会失败。
+    for table in ("events", "seams", "defects", "patches", "plans", "loans", "settings"):
         conn.execute(f"DELETE FROM {table}")
+    conn.execute(
+        "DELETE FROM sqlite_sequence WHERE name IN "
+        "('loans','defects','plans','patches','seams','events')"
+    )
     conn.commit()
     log_event(conn, "reset", {"note": "演示数据已清空"})
     conn.commit()

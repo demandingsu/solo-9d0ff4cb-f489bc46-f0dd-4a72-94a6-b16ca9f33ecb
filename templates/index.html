@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>手摇纸带琴裁接工坊 · 工作台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>手摇纸带琴裁接工坊</h1>
+    <p class="sub">建档 → 排版 → 借还 → 错孔上报 → 归还重排 → 裁接完工</p>
+  </div>
+  <div class="topbar-right">
+    <span id="tape-badge" class="badge">加载中…</span>
+    <span id="server-time" class="muted"></span>
+  </div>
+</header>
+
+<main>
+  <div id="banner" class="banner hidden"></div>
+
+  <section class="grid">
+    <!-- 左列：建档与借还 -->
+    <div class="col">
+      <section class="card" id="card-settings">
+        <h2>① 纸带建档与排版</h2>
+        <form id="form-plan">
+          <label>总列数（1..500）
+            <input name="total_columns" type="number" min="1" max="500" value="30" required>
+          </label>
+          <label>可下刀的列间位置（逗号分隔，可含 0/N）
+            <input name="cut_positions" type="text" value="0,5,10,15,20,25,30">
+          </label>
+          <label>接缝最小间距（列）
+            <input name="min_gap" type="number" min="0" value="2">
+          </label>
+          <label class="inline">
+            <input name="include_edges" type="checkbox" checked> 纸带两端 0/N 恒为端点
+          </label>
+          <label>初始错孔列（可选）
+            <input name="defects" type="text" placeholder="如 7,18">
+          </label>
+          <button type="submit" class="primary" id="btn-plan">提交并生成初排方案</button>
+        </form>
+      </section>
+
+      <section class="card" id="card-loan">
+        <h2>② 纸带借出 / 归还</h2>
+        <div id="loan-instock">
+          <p class="muted">仅当纸带<b>在库</b>且<b>无待修错孔</b>时可借出。借出后参数锁定、暂停发待剪清单与完工确认。</p>
+          <form id="form-lend">
+            <label>领用人
+              <input name="borrower_name" type="text" placeholder="如 排练室 周师傅" required>
+            </label>
+            <label>联系方式
+              <input name="borrower_contact" type="text" placeholder="如 内线 802 / 微信 zhou" required>
+            </label>
+            <label>备注（可选）
+              <input name="note" type="text" placeholder="如 排练室借走试机">
+            </label>
+            <button type="submit" class="primary">登记借出并开借条</button>
+          </form>
+        </div>
+        <div id="loan-out" class="hidden">
+          <div class="loan-box">
+            <p><b>借条号：</b><span id="out-receipt"></span></p>
+            <p><b>领用人：</b><span id="out-borrower"></span></p>
+            <p><b>联系方式：</b><span id="out-contact"></span></p>
+            <p><b>借出时间：</b><span id="out-lent-at"></span></p>
+            <p id="out-note-line" class="hidden"><b>备注：</b><span id="out-note"></span></p>
+            <p class="warn">纸带不在工坊：参数已锁定，待剪清单暂停下发，完工确认暂停。</p>
+            <p class="muted">借出期间仍可在右侧登记错孔，界面会提示应联系哪位领用人。</p>
+          </div>
+          <form id="form-return">
+            <label>凭借条号归还
+              <input name="receipt_no" type="text" placeholder="如 JT-0001" required>
+            </label>
+            <button type="submit" class="primary">归还并按原规则重排</button>
+          </form>
+        </div>
+        <div id="retry-replan" class="hidden">
+          <p class="warn">上次重排未成功：纸带已收回、错孔保留。可调整上方参数后重新排版，或直接重试。</p>
+          <button id="btn-replan" class="primary">按当前参数重新排版</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>③ 借还记录（重启可查）</h2>
+        <div class="table-wrap">
+          <table id="table-loans">
+            <thead>
+              <tr><th>借条号</th><th>领用人/联系</th><th>借出</th><th>归还</th><th>状态/重排</th><th>归还时点错孔</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- 右列：错孔、清单、历史 -->
+    <div class="col">
+      <section class="card" id="card-report">
+        <h2>④ 错孔上报</h2>
+        <form id="form-report">
+          <label>新报错孔列（逗号分隔）
+            <input name="columns" type="text" placeholder="如 12,23" required>
+          </label>
+          <button type="submit" class="primary">登记错孔</button>
+        </form>
+        <p id="report-hint" class="muted"></p>
+        <p>在册待修错孔：<b id="active-defects">—</b></p>
+        <div class="table-wrap">
+          <table id="table-defects">
+            <thead><tr><th>列号</th><th>状态</th><th>来源</th><th>登记时间</th><th>关联借条</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" id="card-plan">
+        <h2>⑤ 当前待剪清单</h2>
+        <div id="plan-body"><p class="muted">尚未生成方案。</p></div>
+      </section>
+
+      <section class="card">
+        <h2>⑥ 历史方案与事件</h2>
+        <details>
+          <summary>历史方案（最近 30 条）</summary>
+          <div class="table-wrap">
+            <table id="table-plans">
+              <thead><tr><th>#</th><th>状态</th><th>补段</th><th>时间/原因</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </details>
+        <details>
+          <summary>事件流水（最近 50 条）</summary>
+          <ul id="event-list" class="events"></ul>
+        </details>
+        <button id="btn-reset" class="danger">清空全部演示数据</button>
+      </section>
+    </div>
+  </div>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

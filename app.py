@@ -3,10 +3,13 @@
 页面：GET /            单页裁接工作台（templates/index.html + static/）
 接口：
   GET  /healthz                  健康检查
-  GET  /api/state                 全量工作台状态（参数/错孔/清单/完工记录/历史）
+  GET  /api/state                 全量工作台状态（参数/错孔/清单/完工记录/借还/历史）
   POST /api/plan                  提交总列数、可下刀位置、错孔列、接缝最小间距并排版
-  POST /api/report                追加报错孔列，按已存参数对“补后重排”
+  POST /api/report                追加报错孔列；在库则“补后重排”，借出则只登记不重排
   POST /api/patches/<id>/complete 工人勾记某补段接好（消去该段错孔）
+  POST /api/loans/lend            借出纸带（在库且无待修错孔才允许，发借条）
+  POST /api/loans/return          凭借条号归还，按原规则重排（无解/出错照样收回）
+  POST /api/replan                对在册错孔手动重排（重排失败提示后可再试）
   POST /api/reset                 清空全部演示数据
 """
 
@@ -100,6 +103,54 @@ def _config_snapshot(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _lending_lock_error(conn) -> dict[str, Any] | None:
+    """纸带借出期间锁住参数、暂停发清单与完工确认。"""
+    loan = db.get_active_loan(conn)
+    if loan is None:
+        return None
+    return {
+        "ok": False,
+        "error": (f"纸带已借出（借条号 {loan['receipt_no']}，领用人 {loan['borrower_name']}），"
+                  "期间参数锁定、不发待剪清单、不能确认完工；请先凭借条号归还。"),
+        "receipt_no": loan["receipt_no"],
+    }
+
+
+def _clean_text(value: Any, field: str, max_len: int = 50) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"请填写{field}。")
+    if len(text) > max_len:
+        raise ValueError(f"{field}长度不能超过 {max_len} 个字符。")
+    return text
+
+
+def _return_receipt(loan: dict[str, Any]) -> dict[str, Any]:
+    """构造（或复刻）归还回执；重复归还时字段保持不变。"""
+    if loan["status"] != "returned":
+        return {"receipt_no": loan["receipt_no"], "status": "out"}
+    if loan["return_ok"]:
+        replan_status = "ok"
+        note = "已按原规则重排，新待剪清单已下发。"
+    else:
+        replan_status = "failed"
+        note = "重排无解或出错：纸带已收回，错孔全部保留，可调整参数后点击“重新排版”。"
+    return {
+        "receipt_no": loan["receipt_no"],
+        "borrower_name": loan["borrower_name"],
+        "borrower_contact": loan["borrower_contact"],
+        "lent_at": loan["lent_at"],
+        "returned_at": loan["returned_at"],
+        "replan_status": replan_status,
+        "replan_reason": loan["return_reason"],
+        "replan_error": loan["return_error"],
+        "plan_id": loan["return_plan_id"],
+        "defect_count": loan["return_defect_count"],
+        "defect_columns": loan["return_defect_columns"],
+        "note": note,
+    }
+
+
 def run_planning(conn, cfg: dict[str, Any], new_defects: list[int] | None = None,
                  defect_source: str = "form") -> dict[str, Any]:
     """落参数 -> 登记错孔 -> 汇总已补段/旧接缝 -> 求解 -> 落方案或撤清单。"""
@@ -188,6 +239,10 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.post("/api/plan")
     def api_plan():
+        conn = get_conn()
+        locked = _lending_lock_error(conn)
+        if locked is not None:
+            return jsonify(locked), 409
         p = _payload()
         try:
             cfg = _config_from_payload(p)
@@ -229,9 +284,145 @@ def create_app(db_path: str | None = None) -> Flask:
             return jsonify({"ok": False, "error": str(exc)}), 400
         if not columns:
             return jsonify({"ok": False, "error": "请至少填写一个错孔列。"}), 400
+
+        loan = db.get_active_loan(conn)
+        if loan is not None:
+            # 借出期间照收错孔报告，但不重排、不动清单；错孔关联到当前借条。
+            inserted = db.add_defect_reports(conn, columns, "report", loan_id=loan["id"])
+            conn.commit()
+            return jsonify({
+                "ok": True,
+                "mode": "registered_only",
+                "inserted": inserted,
+                "message": (f"错孔已登记（新增列：{inserted or '无，列号已在册'}）。"
+                            f"纸带仍由 {loan['borrower_name']} 借走，"
+                            f"请联系 {loan['borrower_contact']}；归还后再统一重排。"),
+                "receipt_no": loan["receipt_no"],
+                "borrower_name": loan["borrower_name"],
+                "borrower_contact": loan["borrower_contact"],
+                "active_defect_columns": db.active_defect_columns(conn),
+                "state": db.get_state(conn),
+            })
+
         cfg = _config_from_settings(settings)
         try:
             outcome = run_planning(conn, cfg, new_defects=columns, defect_source="report")
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"重排服务异常：{exc}"}), 500
+        outcome["mode"] = "replanned"
+        return jsonify(outcome)
+
+    @app.post("/api/loans/lend")
+    def api_lend():
+        p = _payload()
+        conn = get_conn()
+        if db.get_settings(conn) is None:
+            return jsonify({"ok": False,
+                            "error": "纸带尚未建档：请先填写纸带参数并生成初排方案，再办理借出。"}), 400
+        active_loan = db.get_active_loan(conn)
+        if active_loan is not None:
+            return jsonify({
+                "ok": False,
+                "error": (f"纸带已被 {active_loan['borrower_name']} 借走"
+                          f"（借条号 {active_loan['receipt_no']}），未归还前不能再次借出。"),
+                "active_loan": active_loan,
+            }), 409
+        active_defects = db.active_defect_columns(conn)
+        if active_defects:
+            return jsonify({
+                "ok": False,
+                "error": (f"纸带存在 {len(active_defects)} 个待修错孔（列 "
+                          f"{'、'.join(map(str, active_defects))}），须处理完毕才能借出。"),
+                "active_defect_columns": active_defects,
+            }), 409
+        try:
+            name = _clean_text(p.get("borrower_name"), "领用人姓名")
+            contact = _clean_text(p.get("borrower_contact"), "联系方式")
+            note = str(p.get("note", "") or "").strip() or None
+            if note and len(note) > 200:
+                raise ValueError("备注长度不能超过 200 个字符。")
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        loan = db.create_loan(conn, name, contact, note)
+        conn.commit()
+        return jsonify({"ok": True, "loan": loan, "state": db.get_state(conn)})
+
+    @app.post("/api/loans/return")
+    def api_return():
+        p = _payload()
+        conn = get_conn()
+        receipt_no = str(p.get("receipt_no", p.get("receipt", "")) or "").strip()
+        if not receipt_no:
+            return jsonify({"ok": False, "error": "请填写借条号。"}), 400
+        loan = db.get_loan_by_receipt(conn, receipt_no)
+        if loan is None:
+            return jsonify({"ok": False, "error": f"借条号 {receipt_no} 不存在。"}), 404
+        if loan["status"] == "returned":
+            # 重复归还：原样返回原回执，不触发任何重排或新登记。
+            return jsonify({
+                "ok": True,
+                "duplicate": True,
+                "message": f"借条 {receipt_no} 已归还过，以下为原回执，未重复处理。",
+                "loan": loan,
+                "receipt": _return_receipt(loan),
+                "state": db.get_state(conn),
+            })
+
+        # 1) 先收回纸带并定格在册错孔（归还与报错交错时，已登记的错孔全部带入）。
+        defect_columns = db.active_defect_columns(conn)
+        db.mark_loan_returned(conn, loan["id"], defect_columns)
+        conn.commit()
+
+        # 2) 按原规则重排；无解或异常都不影响收回结果，错孔原样保留。
+        settings = db.get_settings(conn)
+        cfg = _config_from_settings(settings) if settings else None
+        outcome: dict[str, Any]
+        if cfg is None:
+            outcome = {"ok": False, "reason": "纸带参数缺失，无法重排。"}
+            db.finish_loan_replan(conn, loan["id"], ok=False, plan_id=None,
+                                  reason=outcome["reason"])
+            conn.commit()
+        else:
+            try:
+                outcome = run_planning(conn, cfg, new_defects=None,
+                                       defect_source="return")
+            except Exception as exc:
+                # run_planning 内部已写未提交的数据先回滚，绝不波及上面已提交的收回记录。
+                conn.rollback()
+                db.finish_loan_replan(conn, loan["id"], ok=False, plan_id=None,
+                                      reason="重排服务异常", error=str(exc))
+                conn.commit()
+                outcome = {"ok": False, "reason": f"重排服务异常：{exc}"}
+            else:
+                plan_id = outcome.get("plan_id") or outcome.get("withdrawn_plan_id")
+                db.finish_loan_replan(
+                    conn, loan["id"], ok=bool(outcome["ok"]), plan_id=plan_id,
+                    reason=None if outcome["ok"] else outcome.get("reason"))
+                conn.commit()
+
+        loan_after = db.get_loan(conn, loan["id"])
+        return jsonify({
+            "ok": True,
+            "duplicate": False,
+            "loan": loan_after,
+            "replan": outcome,
+            "replannable": not outcome.get("ok", False),
+            "receipt": _return_receipt(loan_after),
+            "state": db.get_state(conn),
+        })
+
+    @app.post("/api/replan")
+    def api_replan():
+        conn = get_conn()
+        locked = _lending_lock_error(conn)
+        if locked is not None:
+            return jsonify(locked), 409
+        settings = db.get_settings(conn)
+        if settings is None:
+            return jsonify({"ok": False, "error": "尚未建立纸带参数，无法重排。"}), 400
+        cfg = _config_from_settings(settings)
+        try:
+            outcome = run_planning(conn, cfg, new_defects=None, defect_source="manual_replan")
         except Exception as exc:
             return jsonify({"ok": False, "error": f"重排服务异常：{exc}"}), 500
         return jsonify(outcome)
@@ -239,11 +430,25 @@ def create_app(db_path: str | None = None) -> Flask:
     @app.post("/api/patches/<int:patch_id>/complete")
     def api_complete_patch(patch_id: int):
         conn = get_conn()
+        locked = _lending_lock_error(conn)
+        if locked is not None:
+            return jsonify(locked), 409
         patch = db.complete_patch(conn, patch_id)
         if patch is None:
             return jsonify({"ok": False, "error": f"补段 #{patch_id} 不存在。"}), 404
         conn.commit()
         return jsonify({"ok": True, "patch": patch, "state": db.get_state(conn)})
+
+    @app.get("/api/loans/<receipt_no>")
+    def api_get_loan(receipt_no: str):
+        conn = get_conn()
+        loan = db.get_loan_by_receipt(conn, receipt_no.strip())
+        if loan is None:
+            return jsonify({"ok": False, "error": f"借条号 {receipt_no} 不存在。"}), 404
+        body = {"ok": True, "loan": loan}
+        if loan["status"] == "returned":
+            body["receipt"] = _return_receipt(loan)
+        return jsonify(body)
 
     @app.post("/api/reset")
     def api_reset():

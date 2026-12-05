@@ -1,0 +1,92 @@
+:root {
+  --bg: #f4f1ea;
+  --card: #fffdf8;
+  --ink: #2b2620;
+  --muted: #7d7468;
+  --line: #ddd4c5;
+  --brand: #8a5a2b;
+  --brand-dark: #6e451f;
+  --green: #2e7d4f;
+  --red: #b03a2e;
+  --amber: #9a6b14;
+  --blue: #24588f;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.5;
+}
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 14px 24px; background: var(--brand-dark); color: #fdf6ec;
+}
+.topbar h1 { margin: 0; font-size: 20px; }
+.topbar .sub { margin: 2px 0 0; font-size: 12px; opacity: .85; }
+.topbar-right { text-align: right; display: flex; flex-direction: column; gap: 4px; }
+.badge {
+  display: inline-block; padding: 4px 12px; border-radius: 999px;
+  font-size: 13px; font-weight: 700;
+}
+.badge.in_stock { background: #d8eedf; color: var(--green); }
+.badge.out { background: #f8ddd9; color: var(--red); }
+.badge.idle { background: #e7e0d4; color: var(--muted); }
+main { padding: 18px 24px 48px; max-width: 1280px; margin: 0 auto; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+.col { display: flex; flex-direction: column; gap: 16px; }
+.card {
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; padding: 16px 18px;
+  box-shadow: 0 1px 3px rgba(60, 40, 10, .06);
+}
+.card h2 { margin: 0 0 12px; font-size: 16px; color: var(--brand-dark); }
+label { display: block; font-size: 13px; margin-bottom: 10px; color: #4a4238; }
+label.inline { display: flex; align-items: center; gap: 6px; }
+input[type=text], input[type=number] {
+  width: 100%; margin-top: 4px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 6px; font-size: 14px; background: #fff;
+}
+input:disabled { background: #efe9df; color: var(--muted); }
+button {
+  cursor: pointer; border: none; border-radius: 6px;
+  padding: 9px 16px; font-size: 14px; font-weight: 600;
+}
+button.primary { background: var(--brand); color: #fff; }
+button.primary:hover { background: var(--brand-dark); }
+button.danger { background: #f3e2df; color: var(--red); margin-top: 10px; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.muted { color: var(--muted); font-size: 13px; }
+.warn { color: var(--amber); font-size: 13px; font-weight: 600; }
+.hidden { display: none !important; }
+.banner {
+  margin-bottom: 14px; padding: 10px 14px; border-radius: 8px;
+  font-size: 14px; border: 1px solid;
+}
+.banner.ok { background: #e6f4eb; border-color: #b6dcc4; color: var(--green); }
+.banner.err { background: #fbe7e4; border-color: #ecc0ba; color: var(--red); }
+.banner.info { background: #e7eff9; border-color: #bcd4ee; color: var(--blue); }
+.loan-box {
+  background: #fbf3e7; border: 1px solid #e6d2b3; border-radius: 8px;
+  padding: 10px 14px; margin-bottom: 12px;
+}
+.loan-box p { margin: 4px 0; font-size: 13px; }
+.table-wrap { overflow-x: auto; margin-top: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f1e9dc; }
+.pill { padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.pill.active, .pill.out, .pill.pending { background: #f8ddd9; color: var(--red); }
+.pill.returned, .pill.repaired, .pill.done, .pill.completed { background: #d8eedf; color: var(--green); }
+.pill.withdrawn, .pill.superseded { background: #ece5d8; color: var(--muted); }
+.pill.failed { background: #f6e3c8; color: var(--amber); }
+.patch-row { display: flex; gap: 10px; align-items: center;
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px;
+  background: #fff; font-size: 13px; }
+.patch-row.done { background: #f2f8f4; }
+.patch-row .grow { flex: 1; }
+.events { font-size: 12px; color: #554c41; padding-left: 18px; max-height: 260px; overflow: auto; }
+.events li { margin-bottom: 4px; }
+code { background: #efe8db; padding: 1px 5px; border-radius: 4px; font-size: 12px; }

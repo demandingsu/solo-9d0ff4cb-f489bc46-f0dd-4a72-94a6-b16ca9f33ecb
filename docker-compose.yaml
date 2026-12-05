@@ -1,0 +1,21 @@
+services:
+  tape-workbench:
+    build: .
+    image: paper-tape-workbench:latest
+    container_name: paper-tape-workbench
+    ports:
+      - "8000:8000"
+    environment:
+      TAPE_DB: /data/tape.db
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - tape-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  tape-data:
